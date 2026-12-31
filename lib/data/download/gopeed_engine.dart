@@ -1,3 +1,11 @@
+/*
+ * YunX (云析) - A network drive share-link parser and high-speed downloader.
+ * Copyright (C) 2026 CYQawa
+ *
+ * 本文件以 GNU Affero General Public License v3.0 或更新版本授权。
+ * 详见项目根目录 LICENSE。
+ */
+
 import 'dart:convert';
 import 'dart:ffi';
 import 'dart:io';
@@ -5,7 +13,9 @@ import 'dart:math';
 
 import 'package:dio/dio.dart';
 import 'package:ffi/ffi.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
+import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
 class GopeedException implements Exception {
@@ -209,6 +219,30 @@ class GopeedEngine {
     );
   }
 
+  /// 任务失败的具体原因。Gopeed 把错误挂在任务对象上，状态接口里没有，
+  /// 失败时补一次查询，让用户看到「证书错误 / 403 / 磁盘满」而不是统一一句失败。
+  Future<String?> taskError(String id) async {
+    try {
+      final response = await _dio.get<Map<String, dynamic>>('/tasks/$id');
+      final data = _unwrap(response.data);
+      if (data is! Map) return null;
+      final raw = data['errors'] ?? data['error'];
+      final messages = <String>[];
+      if (raw is Iterable) {
+        for (final item in raw) {
+          final text = item is Map ? '${item['message'] ?? ''}' : '$item';
+          if (text.trim().isNotEmpty && text != 'null') messages.add(text.trim());
+        }
+      } else {
+        final text = '$raw';
+        if (text.trim().isNotEmpty && text != 'null') messages.add(text.trim());
+      }
+      return messages.isEmpty ? null : messages.join('；');
+    } catch (_) {
+      return null;
+    }
+  }
+
   Future<void> pause(String id) => _put('/tasks/$id/pause');
   Future<void> resume(String id) => _put('/tasks/$id/continue');
 
@@ -361,25 +395,67 @@ class GopeedEngine {
   static _GopeedLastErrorNative? _lastErrorNative;
   static _GopeedFreeNative? _freeNative;
 
+  static const String _windowsLibraryName = 'libgopeed.dll';
+
+  /// 内核 DLL 的加载路径：优先用 exe 同目录的绝对路径。
+  ///
+  /// 裸文件名会走系统搜索顺序，可能被 PATH 上的同名 DLL 抢先命中；安装包
+  /// 升级后旧副本还残留在别处时，就会加载到不兼容的内核。
+  @visibleForTesting
+  static String windowsLibraryPathFrom(String executablePath) {
+    if (executablePath.isEmpty) return _windowsLibraryName;
+    // 路径风格固定为 windows，测试在 Linux 上也能得到一致结果。
+    final context = p.Context(style: p.Style.windows);
+    return context.joinAll([context.dirname(executablePath), _windowsLibraryName]);
+  }
+
   static void _ensureWindowsBindings() {
     if (_lib != null) return;
-    final lib = DynamicLibrary.open('libgopeed.dll');
+    final candidates = <String>[
+      windowsLibraryPathFrom(Platform.resolvedExecutable),
+      _windowsLibraryName,
+    ];
+    DynamicLibrary? lib;
+    Object? lastError;
+    for (final candidate in candidates) {
+      try {
+        lib = DynamicLibrary.open(candidate);
+        break;
+      } catch (error) {
+        lastError = error;
+      }
+    }
+    if (lib == null) {
+      throw GopeedException(
+        '未能加载下载内核 $_windowsLibraryName（$lastError）。'
+        '请按官方安装包重新安装云析，或检查杀毒软件是否隔离了安装目录下的该文件。',
+      );
+    }
+    try {
+      _startNative = lib.lookupFunction<_GopeedStartC, _GopeedStartDart>(
+        'GopeedStart',
+      );
+      _stopNative = lib.lookupFunction<Void Function(), void Function()>(
+        'GopeedStop',
+      );
+      _lastErrorNative = lib
+          .lookupFunction<Pointer<Utf8> Function(), Pointer<Utf8> Function()>(
+            'GopeedLastError',
+          );
+      _freeNative = lib
+          .lookupFunction<
+            Void Function(Pointer<Utf8>),
+            void Function(Pointer<Utf8>)
+          >('GopeedFree');
+    } catch (error) {
+      // 导出符号缺失说明内核版本不匹配，不要留下半初始化的静态状态。
+      _startNative = null;
+      _stopNative = null;
+      _lastErrorNative = null;
+      _freeNative = null;
+      throw GopeedException('下载内核版本不匹配（$error），请重新安装云析。');
+    }
     _lib = lib;
-    _startNative = lib.lookupFunction<_GopeedStartC, _GopeedStartDart>(
-      'GopeedStart',
-    );
-    _stopNative = lib.lookupFunction<Void Function(), void Function()>(
-      'GopeedStop',
-    );
-    _lastErrorNative = lib
-        .lookupFunction<Pointer<Utf8> Function(), Pointer<Utf8> Function()>(
-          'GopeedLastError',
-        );
-    _freeNative = lib
-        .lookupFunction<
-          Void Function(Pointer<Utf8>),
-          void Function(Pointer<Utf8>)
-        >('GopeedFree');
   }
 
   static int _startWindows(String config) {
@@ -388,10 +464,7 @@ class GopeedEngine {
     try {
       final port = _startNative!(pointer);
       if (port <= 0) {
-        final errPtr = _lastErrorNative!();
-        final err = errPtr.toDartString();
-        _freeNative!(errPtr);
-        throw GopeedException(err.isEmpty ? 'Gopeed 内核启动失败' : err);
+        throw GopeedException(_windowsLastError());
       }
       return port;
     } finally {
@@ -399,9 +472,28 @@ class GopeedEngine {
     }
   }
 
+  /// 取内核侧错误文本；取不到时给一句可用的兜底描述。
+  static String _windowsLastError() {
+    try {
+      final lastError = _lastErrorNative;
+      final free = _freeNative;
+      if (lastError == null || free == null) return 'Gopeed 内核启动失败';
+      final pointer = lastError();
+      if (pointer.address == 0) return 'Gopeed 内核启动失败';
+      final message = pointer.toDartString();
+      free(pointer);
+      return message.isEmpty ? 'Gopeed 内核启动失败' : message;
+    } catch (_) {
+      return 'Gopeed 内核启动失败';
+    }
+  }
+
   static void _stopWindows() {
-    _ensureWindowsBindings();
-    _stopNative!();
+    // 内核没起来时不要再去加载 DLL：退出阶段抛异常会盖住真正的失败原因。
+    if (_lib == null) return;
+    try {
+      _stopNative?.call();
+    } catch (_) {}
   }
 }
 

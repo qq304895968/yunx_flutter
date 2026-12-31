@@ -502,10 +502,14 @@ class DownloadController extends ChangeNotifier {
           return;
         }
         if (status.isError) {
+          final reason = await gopeed.taskError(taskId);
+          AppLog.instance.warning(
+            '下载失败：任务 ${task.id}，${reason ?? '内核未给出原因'}',
+          );
           await repository.updateStatus(
             task.id,
             DownloadStatus.failed,
-            error: 'Gopeed 下载失败',
+            error: failureText(reason),
           );
           return;
         }
@@ -529,10 +533,11 @@ class DownloadController extends ChangeNotifier {
       }
     } catch (error) {
       if (!active.cancelled && task != null) {
+        AppLog.instance.warning('下载异常：任务 ${task.id} $error');
         await repository.updateStatus(
           task.id,
           DownloadStatus.failed,
-          error: '$error',
+          error: failureText('$error'),
         );
       }
     } finally {
@@ -754,6 +759,14 @@ class DownloadController extends ChangeNotifier {
 
   void _notify() {
     if (!_disposed) notifyListeners();
+  }
+
+  /// 失败文案：内核给了原因就写原因，并限制长度避免撑爆下载列表。
+  static String failureText(String? reason) {
+    final text = (reason ?? '').replaceAll(RegExp(r'\s+'), ' ').trim();
+    if (text.isEmpty) return 'Gopeed 下载失败';
+    final label = text.length > 160 ? '${text.substring(0, 160)}…' : text;
+    return '下载失败：$label';
   }
 
   static String _formatSpeed(double bytes) {

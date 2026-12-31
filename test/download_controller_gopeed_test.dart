@@ -399,4 +399,23 @@ void main() {
     await Future<void>.delayed(const Duration(milliseconds: 700));
     expect(controller.activeCount, 0);
   });
+
+  test('失败文案带原因并限制长度', () {
+    expect(DownloadController.failureText(null), 'Gopeed 下载失败');
+    expect(
+      DownloadController.failureText('  403\nForbidden  '),
+      '下载失败：403 Forbidden',
+    );
+    final long = DownloadController.failureText('x' * 500);
+    expect(long.length, lessThanOrEqualTo('下载失败：'.length + 161));
+    expect(long.endsWith('…'), isTrue);
+  });
+
+  test('Windows 内核 DLL 优先取 exe 同目录', () {
+    expect(
+      GopeedEngine.windowsLibraryPathFrom(r'C:\Program Files\YunX\yunx.exe'),
+      r'C:\Program Files\YunX\libgopeed.dll',
+    );
+    expect(GopeedEngine.windowsLibraryPathFrom(''), 'libgopeed.dll');
+  });
 }

@@ -68,7 +68,7 @@ jobs:
             --prerelease \
             --title "$TAG" \
             --target "$GITHUB_SHA" \
-            --notes "云析 YunX 自动构建"
+            --notes "云析 YunX 自动构建。Windows 下载 \`yunx-windows-x64-setup.exe\`，双击安装（不需要命令行，也不需要管理员权限）；\`yunx-windows-x64.zip\` 是给想自己指定目录的高级用户的便携版。Android 下载 \`yunx-release-signed.apk\`（未配置证书时为 \`-unsigned\`，需自行签名）。"
 
   android:
     name: Android APK
@@ -237,13 +237,132 @@ jobs:
       - name: 构建 Windows release
         run: flutter build windows --release
 
-      - name: 打包产物
+      # 运行库清单打印出来，安装包缺文件时能直接从日志判断（不额外校验
+      # 具体某个 DLL 是否必须：插件与 native assets 会随依赖变化）。
+      - name: 检查构建产物
         shell: pwsh
         run: |
           $src = "build\windows\x64\runner\Release"
           if (-not (Test-Path $src)) { throw "未找到构建输出目录：$src" }
+          Get-ChildItem $src -Recurse -File |
+            Sort-Object Length -Descending |
+            Select-Object -First 25 @{n='MB';e={[math]::Round($_.Length/1MB,2)}}, Name |
+            Format-Table -AutoSize
+          foreach ($required in @('yunx.exe', 'flutter_windows.dll', 'data\flutter_assets')) {
+            if (-not (Test-Path (Join-Path $src $required))) { throw "产物缺少 $required" }
+          }
+
+      - name: 打包便携版
+        shell: pwsh
+        run: |
+          $src = "build\windows\x64\runner\Release"
           Compress-Archive -Path "$src\*" -DestinationPath "yunx-windows-x64.zip" -Force
           Get-Item yunx-windows-x64.zip | Format-List Name, Length
+
+      # 安装向导用简体中文：Inno Setup 官方发行包不一定带 ChineseSimplified.isl，
+      # 这里从上游仓库取，缺 BOM 时补上（Unicode Inno 按 BOM 判断 UTF-8）。
+      # 下载失败不阻断构建，退回英文向导即可。
+      - name: 准备安装包语言文件
+        shell: pwsh
+        run: |
+          $target = "installer\Languages\ChineseSimplified.isl"
+          New-Item -ItemType Directory -Force (Split-Path $target) | Out-Null
+          try {
+            $url = 'https://github.com/jrsoftware/issrc/raw/main/Files/Languages/ChineseSimplified.isl'
+            Invoke-WebRequest -Uri $url -OutFile $target -UseBasicParsing -TimeoutSec 90
+            $bytes = [IO.File]::ReadAllBytes((Resolve-Path $target).Path)
+            if ($bytes.Length -lt 3 -or $bytes[0] -ne 0xEF -or $bytes[1] -ne 0xBB -or $bytes[2] -ne 0xBF) {
+              [IO.File]::WriteAllBytes((Resolve-Path $target).Path, [byte[]](0xEF,0xBB,0xBF) + $bytes)
+            }
+            Write-Host "简体中文语言文件就绪：$((Get-Item $target).Length) 字节"
+          } catch {
+            Remove-Item $target -ErrorAction SilentlyContinue
+            Write-Warning "下载语言文件失败，安装包将使用英文向导：$_"
+          }
+
+      - name: 定位 Inno Setup
+        id: iscc
+        shell: pwsh
+        run: |
+          $candidates = @(
+            "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+            "$env:ProgramFiles\Inno Setup 6\ISCC.exe"
+          )
+          $iscc = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $iscc) {
+            Write-Host '未预装 Inno Setup，尝试用 Chocolatey 安装...'
+            choco install innosetup -y --no-progress
+            $iscc = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+          }
+          if (-not $iscc) {
+            $cmd = Get-Command ISCC.exe -ErrorAction SilentlyContinue
+            if ($cmd) { $iscc = $cmd.Source }
+          }
+          if (-not $iscc) { throw '未找到 ISCC.exe，无法生成 setup.exe' }
+          Write-Host "ISCC: $iscc"
+          "path=$iscc" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: 生成 setup.exe
+        shell: pwsh
+        env:
+          ISCC: ${{ steps.iscc.outputs.path }}
+        run: |
+          $pubspec = Get-Content pubspec.yaml -Raw
+          $raw = [regex]::Match($pubspec, '(?m)^version:\s*(\S+)').Groups[1].Value
+          if (-not $raw) { throw "无法从 pubspec.yaml 读取版本号" }
+          $parts = $raw -split '\+'
+          $appVersion = $parts[0]
+          $build = if ($parts.Count -gt 1) { $parts[1] } else { '1' }
+          # 文件属性里的版本必须是纯数字：预发布号会被 Inno Setup 拒绝。
+          $numeric = ($appVersion -split '-')[0]
+          Write-Host "安装包版本: $appVersion (build $build) -> $numeric.$build"
+          $defines = @(
+            "/DAppVersion=$appVersion",
+            "/DVersionNumber=$numeric.$build",
+            "/DBuildNumber=$build"
+          )
+          $iss = "installer\yunx.iss"
+          & $env:ISCC @defines $iss
+          if ($LASTEXITCODE -ne 0) {
+            # 多半是语言文件版本与 runner 上的 Inno Setup 不匹配：退回内置英文向导再试一次。
+            Write-Warning '安装包编译失败，去掉简体中文语言文件后重试'
+            Remove-Item "installer\Languages\ChineseSimplified.isl" -ErrorAction SilentlyContinue
+            & $env:ISCC @defines $iss
+          }
+          if ($LASTEXITCODE -ne 0) { throw "ISCC 编译失败（退出码 $LASTEXITCODE）" }
+          $exe = Get-ChildItem "installer\Output\*.exe" | Select-Object -First 1
+          if (-not $exe) { throw '未生成 setup.exe' }
+          Rename-Item $exe.FullName "yunx-windows-x64-setup.exe"
+          Get-Item "installer\Output\yunx-windows-x64-setup.exe" | Format-List Name, Length
+
+      # 配好 WIN_CERT_BASE64 / WIN_CERT_PASSWORD 就给 setup.exe 做代码签名；
+      # 没配则产物未签名，用户首次运行时 Windows 可能弹 SmartScreen 提示。
+      # 任何签名材料都不要打印、提交或写入日志。
+      - name: 签名安装包
+        shell: pwsh
+        env:
+          WIN_CERT_BASE64: ${{ secrets.WIN_CERT_BASE64 }}
+          WIN_CERT_PASSWORD: ${{ secrets.WIN_CERT_PASSWORD }}
+        run: |
+          $exe = "installer\Output\yunx-windows-x64-setup.exe"
+          if (-not $env:WIN_CERT_BASE64) {
+            Write-Host '未配置 WIN_CERT_BASE64，安装包保持未签名发布'
+            exit 0
+          }
+          $pfx = Join-Path $env:RUNNER_TEMP 'yunx-setup.pfx'
+          [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:WIN_CERT_BASE64))
+          $password = ConvertTo-SecureString $env:WIN_CERT_PASSWORD -AsPlainText -Force
+          $imported = Import-PfxCertificate -FilePath $pfx -CertStoreLocation Cert:\CurrentUser\My -Password $password
+          Remove-Item $pfx -Force
+          $thumb = $imported.Thumbprint
+          $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\signtool.exe" |
+            Select-Object -Last 1
+          if (-not $signtool) { throw '未找到 signtool.exe' }
+          & $signtool.FullName sign /fd SHA256 /sha1 $thumb /tr http://timestamp.digicert.com /td SHA256 $exe
+          if ($LASTEXITCODE -ne 0) { throw "signtool 签名失败（退出码 $LASTEXITCODE）" }
+          & $signtool.FullName verify /pa $exe
+          if ($LASTEXITCODE -ne 0) { throw '签名校验失败' }
+          Remove-Item "Cert:\CurrentUser\My\$thumb" -ErrorAction SilentlyContinue
 
       - name: 上传 Windows 包到 Release
         if: inputs.release
@@ -252,7 +371,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           TAG: ${{ needs.prepare.outputs.tag }}
-        run: gh release upload $env:TAG yunx-windows-x64.zip --clobber
+        run: |
+          gh release upload $env:TAG yunx-windows-x64.zip --clobber
+          gh release upload $env:TAG "installer\Output\yunx-windows-x64-setup.exe" --clobber
 
   release:
     name: 发布 Release

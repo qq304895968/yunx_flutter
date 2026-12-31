@@ -7,6 +7,7 @@
  */
 
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
@@ -15,8 +16,12 @@ import 'package:path_provider/path_provider.dart';
 
 import '../../core/constants.dart';
 
-/// 应用日志与崩溃记录。日志目录在 Android 上就是 files/logs，
-/// 原生未捕获异常也会写入同一目录，日志页可以一起读取。
+/// 应用日志与崩溃记录。
+///
+/// Dart 日志写在应用私有目录的 `logs/`（Android 是 `files/logs`）。Windows 的
+/// 原生崩溃报告由 `windows/runner/crash_handler.cpp` 写到
+/// `%LOCALAPPDATA%\YunX\crash`——安装到 Program Files 时应用目录不可写，崩溃时
+/// 必须落在用户目录。两个目录都会被日志页一起读取。
 class AppLog {
   AppLog._();
 
@@ -26,6 +31,13 @@ class AppLog {
   static const String _fileName = 'yunx.log';
 
   Directory? _directory;
+
+  /// Windows 原生崩溃报告目录（`%LOCALAPPDATA%\YunX\crash`）。
+  ///
+  /// `crash_handler.cpp` 写在这里，而不是 Dart 侧的 support 目录：安装到
+  /// Program Files 时应用没有写自己目录的权限，崩溃时也必须能落盘。
+  Directory? _nativeDirectory;
+
   Future<void> _writeQueue = Future<void>.value();
   final ValueNotifier<int> revision = ValueNotifier<int>(0);
 
@@ -33,6 +45,20 @@ class AppLog {
 
   /// 等待当前异步日志队列落盘。
   Future<void> flush() => _writeQueue;
+
+  /// 从环境变量推导原生崩溃目录；非 Windows 或缺变量时返回 null。
+  @visibleForTesting
+  static Directory? nativeLogDirectoryFrom(
+    Map<String, String> environment, {
+    required bool isWindows,
+  }) {
+    if (!isWindows) return null;
+    final base = (environment['LOCALAPPDATA'] ?? '').trim();
+    if (base.isEmpty) return null;
+    // 路径风格跟随目标系统，不用宿主平台的 p.join：非 Windows 上也能测。
+    final context = p.Context(style: p.Style.windows);
+    return Directory(context.joinAll([base, 'YunX', 'crash']));
+  }
 
   Future<void> init({Directory? directory}) async {
     if (_directory != null) return;
@@ -43,6 +69,11 @@ class AppLog {
             p.join((await getApplicationSupportDirectory()).path, 'logs'),
           );
       await _directory!.create(recursive: true);
+      final native = nativeLogDirectoryFrom(
+        Platform.environment,
+        isWindows: Platform.isWindows,
+      );
+      if (native != null && await native.exists()) _nativeDirectory = native;
       await _trimIfNeeded();
       await _write('INFO', '应用启动 v${AppInfo.version}');
     } catch (_) {
@@ -109,6 +140,25 @@ class AppLog {
     return buffer.toString();
   }
 
+  /// 保留尾部 [keepBytes] 字节，并回退到下一个整行起点。
+  ///
+  /// 直接按字节切会把 UTF-8 多字节字符（中文日志、堆栈）截成半个序列，
+  /// `readAsString()` 随即抛异常，日志页就什么都读不出来了。
+  @visibleForTesting
+  static List<int> trimTail(List<int> bytes, int keepBytes) {
+    if (bytes.length <= keepBytes) return bytes;
+    var start = bytes.length - keepBytes;
+    final next = bytes.indexOf(0x0A, start);
+    if (next != -1 && next + 1 < bytes.length) {
+      start = next + 1;
+    } else {
+      // 窗口里没有完整行：往前扩到上一个行首，宁可多留也不要截出半个字符。
+      final prev = bytes.lastIndexOf(0x0A, start);
+      start = prev < 0 ? 0 : prev + 1;
+    }
+    return bytes.sublist(start);
+  }
+
   Future<void> _trimIfNeeded() async {
     final dir = _directory;
     if (dir == null) return;
@@ -117,27 +167,62 @@ class AppLog {
     final length = await file.length();
     if (length <= _maxBytes) return;
     final bytes = await file.readAsBytes();
-    final keep = bytes.sublist(bytes.length - _maxBytes ~/ 2);
+    final keep = trimTail(bytes, _maxBytes ~/ 2);
     await file.writeAsBytes(keep, flush: true);
+  }
+
+  /// 列出 Dart 日志与原生崩溃报告，按修改时间从新到旧排序。
+  @visibleForTesting
+  static List<File> collectLogFiles(Iterable<Directory> directories) {
+    final files = <File>[];
+    for (final dir in directories) {
+      if (!dir.existsSync()) continue;
+      for (final entity in dir.listSync(followLinks: false)) {
+        if (entity is! File) continue;
+        final ext = p.extension(entity.path).toLowerCase();
+        if (ext == '.log' || ext == '.txt') files.add(entity);
+      }
+    }
+    files.sort((a, b) {
+      try {
+        final at = a.statSync().modified;
+        final bt = b.statSync().modified;
+        final byTime = bt.compareTo(at);
+        if (byTime != 0) return byTime;
+      } catch (_) {}
+      return b.path.compareTo(a.path);
+    });
+    return files;
+  }
+
+  /// Dart 日志目录 + 原生崩溃目录（存在时）。
+  List<Directory> _logDirectories() {
+    final native =
+        _nativeDirectory ??
+        nativeLogDirectoryFrom(
+          Platform.environment,
+          isWindows: Platform.isWindows,
+        );
+    return [
+      _directory!,
+      if (native != null && native.existsSync()) native,
+    ];
   }
 
   /// 读取 Flutter 日志与原生崩溃日志。
   Future<String> readAll() async {
     final dir = _directory;
     if (dir == null) return '日志目录不可用';
-    final files = <File>[];
-    if (await dir.exists()) {
-      await for (final entity in dir.list()) {
-        if (entity is File && entity.path.endsWith('.log')) files.add(entity);
-      }
-    }
-    files.sort((a, b) => b.path.compareTo(a.path));
+    final files = collectLogFiles(_logDirectories());
     if (files.isEmpty) return '暂无日志';
     final buffer = StringBuffer();
     for (final file in files) {
       try {
         buffer.writeln('===== ${p.basename(file.path)} =====');
-        buffer.writeln(await file.readAsString());
+        // allowMalformed：老日志里可能有被截断的多字节字符，不能因此整页空白。
+        buffer.writeln(
+          utf8.decode(await file.readAsBytes(), allowMalformed: true),
+        );
       } catch (_) {
         // 忽略单个文件读取失败
       }
@@ -148,18 +233,16 @@ class AppLog {
   Future<void> clear() async {
     final dir = _directory;
     if (dir == null) return;
-    try {
-      if (await dir.exists()) {
-        await for (final entity in dir.list()) {
-          if (entity is File && entity.path.endsWith('.log')) {
-            await entity.delete();
-          }
+    for (final target in _logDirectories()) {
+      try {
+        for (final file in collectLogFiles([target])) {
+          await file.delete();
         }
+      } catch (_) {
+        // 清空失败不影响业务
       }
-      await _write('INFO', '日志已清空');
-      revision.value++;
-    } catch (_) {
-      // 清空失败不影响业务
     }
+    await _write('INFO', '日志已清空');
+    revision.value++;
   }
 }

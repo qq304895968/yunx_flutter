@@ -13,6 +13,7 @@ import 'package:flutter/services.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
+import '../system/windows_shell.dart';
 import 'download_models.dart';
 import 'download_path_policy.dart';
 
@@ -110,11 +111,12 @@ class DownloadStorage {
   }) async {
     if (usesLocalFiles) {
       final target = _localPath(uri.isNotEmpty ? uri : path);
-      if (target != null) {
-        await Process.start(Platform.isWindows ? 'explorer.exe' : 'xdg-open', [
-          target,
-        ], mode: ProcessStartMode.detached);
-      }
+      if (target == null) return;
+      // 先走外壳：不会闪出命令行窗口，也跟随用户的默认应用。
+      if (Platform.isWindows && WindowsShell.open(target)) return;
+      await Process.start(Platform.isWindows ? 'explorer.exe' : 'xdg-open', [
+        target,
+      ], mode: ProcessStartMode.detached);
       return;
     }
     await _channel.invokeMethod<void>('openFile', {
@@ -130,6 +132,9 @@ class DownloadStorage {
     if (target == null) return;
     try {
       if (Platform.isWindows) {
+        // ShellExecuteW 直接把 /select,"路径" 交给资源管理器；原来的
+        // Process.start 形式会被整体加引号，导致只打开目录、不选中文件。
+        if (WindowsShell.reveal(target)) return;
         if (await File(target).exists()) {
           await Process.start('explorer.exe', [
             '/select,',

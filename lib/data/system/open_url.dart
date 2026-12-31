@@ -11,6 +11,7 @@ import 'dart:io';
 import 'package:flutter/services.dart';
 
 import '../../core/platform.dart';
+import 'windows_shell.dart';
 
 const MethodChannel _systemChannel = MethodChannel('yunx/system');
 
@@ -18,6 +19,8 @@ const MethodChannel _systemChannel = MethodChannel('yunx/system');
 Future<bool> openExternalUrl(String url) async {
   if (AppPlatform.isWindows) {
     if (!url.startsWith('http://') && !url.startsWith('https://')) return false;
+    // 外壳直发：跟随系统默认浏览器，也不会像命令行工具那样闪出控制台窗口。
+    if (WindowsShell.open(url)) return true;
     try {
       await Process.start('rundll32', [
         'url.dll,FileProtocolHandler',

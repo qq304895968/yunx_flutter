@@ -49,7 +49,8 @@
 ```bash
 flutter pub get
 flutter build apk --release
-flutter build windows --release
+flutter build windows --release          # 绿色版目录：build/windows/x64/runner/Release
+installer\build-setup.cmd                # 或在资源管理器里双击，生成 setup.exe
 ```
 
 APK 产物为 `build/app/outputs/flutter-apk/app-release.apk`。本地直接构建且未提供签名环境变量时产物**未签名**，安装前需要自行签名：
@@ -63,6 +64,35 @@ apksigner sign --ks your-release.jks \
 
 GitHub Actions 的 Android 发布包只包含 `arm64-v8a`（约 40 MB，不打 universal 包），仓库配置 `KEYSTORE_BASE64`、`KEYSTORE_PASSWORD`、`KEY_ALIAS`、`KEY_PASSWORD` 四个 Secrets 后会自动用正式证书签名，产物名为 `yunx-release-signed.apk`；Secrets 未配置时才输出 `yunx-release-unsigned.apk`。签名证书与口令只保存在 GitHub Secrets，不要提交到仓库或写进日志。
 
+### Windows 安装包（setup.exe）
+
+Windows 用户拿到的是**一个 `yunx-windows-x64-setup.exe`**：双击、点「下一步」就装好，
+全程不需要命令行，也不需要管理员权限。安装脚本是 [installer/yunx.iss](installer/yunx.iss)（Inno Setup 6）。
+
+- 默认按当前用户安装到 `%LOCALAPPDATA%\Programs\YunX`；向导里选「为所有用户安装」
+  才会写入 Program Files 并请求一次提权（这是 Windows 自身的授权框，不是命令行）。
+- 桌面快捷方式、开始菜单项、控制面板「卸载」条目自动创建；卸载时保留账号数据与
+  下载记录，除非你在卸载末页确认删除。
+- 安装包会带上 `build/windows/x64/runner/Release` 的全部运行库：`flutter_windows.dll`、
+  `data/`、ANGLE、`libmpv-2.dll`（播放器）与 `libgopeed.dll`（下载内核）。
+- 不会写入 `PATH`、不注册任何命令行工具，也不做静默后台服务。
+
+两条生成方式：
+
+1. **GitHub Actions（推荐）**：Actions → `build` → Run workflow，勾选 `release`。
+   `windows` job 会在 `flutter build windows --release` 之后自动下载安装向导的简体中文
+   语言文件、调用 Inno Setup 编译，并把 `yunx-windows-x64-setup.exe`（和便携版 zip）
+   一起传到同一个 Release。
+2. **本机双击**：先装好 [Flutter](https://docs.flutter.dev/get-started/install/windows)
+   与 [Inno Setup 6](https://jrsoftware.org/isdl.php)，然后双击
+   `installer/build-setup.cmd`。脚本会自动构建、编译安装包并打开产物目录
+   （产物在 `installer/Output/`，两者都缺依赖时只会弹出下载页面，不会留在黑框里）。
+
+未做代码签名时，首次运行 `setup.exe` 可能看到「Windows 已保护你的电脑」：点「更多信息 →
+仍要运行」即可。仓库配置 `WIN_CERT_BASE64`、`WIN_CERT_PASSWORD` 两个 Secrets 后，CI 会用
+`signtool` 自动给安装包签名并校验；没有证书时照常发布未签名包（与 Android 的
+`KEYSTORE_*` 机制同构）。证书与口令只保存在 GitHub Secrets，不要入库、不要打进日志。
+
 ## 本地开发
 
 ```bash
@@ -71,7 +101,7 @@ flutter analyze
 flutter test
 ```
 
-Windows 桌面版使用与 Android 相同的 Dart 业务层，并内置基于 Microsoft Edge WebView2 的网页登录与基于 media_kit / libmpv 的在线播放器。Windows 安装包会携带 `libmpv-2.dll` 和 ANGLE 运行库。Windows 10/11 通常自带 WebView2 Runtime；缺失时应用会提示安装，也可改用手动 Cookie / Token 登录。认证信息的加密导出/导入在 Android 与 Windows 通用，双方备份文件可互相恢复。Android 专属的通知、电池优化和应用图标变体设置不会出现在 Windows 设置页。
+Windows 桌面版使用与 Android 相同的 Dart 业务层，并内置基于 Microsoft Edge WebView2 的网页登录与基于 media_kit / libmpv 的在线播放器。安装包会携带 `libmpv-2.dll` 和 ANGLE 运行库；WebView2 的用户数据目录固定在 `%LOCALAPPDATA%\YunX\WebView2`，因此安装到 Program Files 时普通用户也能正常网页登录。Windows 10/11 通常自带 WebView2 Runtime；缺失时应用会提示安装，也可改用手动 Cookie / Token 登录。认证信息的加密导出/导入在 Android 与 Windows 通用，双方备份文件可互相恢复。Android 专属的通知、电池优化和应用图标变体设置不会出现在 Windows 设置页。
 
 ## 包名与版本
 
@@ -102,6 +132,7 @@ lib/
 └── ui/                      跨页面复用组件
 android/                     Kotlin 原生桥、前台下载服务
 windows/                     Windows 桌面工程（Gopeed 运行库与桌面窗口）
+installer/                   Windows setup.exe 安装脚本与一键构建
 tool/                        图标生成脚本
 assets/                      平台图标与应用图标
 test/                        单元与 Widget 测试

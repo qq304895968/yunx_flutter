@@ -6,6 +6,7 @@
  * 详见项目根目录 LICENSE。
  */
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:yunx/data/download/download_path_policy.dart';
 
@@ -54,5 +55,58 @@ void main() {
     );
     expect(path.directory.split('/').length, DownloadPathPolicy.maxDepth);
     expect(path.fileName, 'a.txt');
+  });
+
+  test('带盘符的绝对路径退化为单文件名', () {
+    final path = DownloadPathPolicy.splitRelative(r'C:\Users\a\movie.mp4');
+    expect(path.directory, isEmpty);
+    expect(path.fileName, 'movie.mp4');
+
+    final unc = DownloadPathPolicy.splitRelative('//server/share/a.zip');
+    expect(unc.directory, isEmpty);
+    expect(unc.fileName, 'a.zip');
+  });
+
+  group('Windows 文件名', () {
+    setUp(() {
+      debugDefaultTargetPlatformOverride = TargetPlatform.windows;
+    });
+    tearDown(() {
+      debugDefaultTargetPlatformOverride = null;
+    });
+
+    test('保留设备名加前缀，普通名字不变', () {
+      expect(DownloadPathPolicy.sanitizeName('CON.txt'), '_CON.txt');
+      expect(DownloadPathPolicy.sanitizeName('nul'), '_nul');
+      expect(DownloadPathPolicy.sanitizeName('COM1.mkv'), '_COM1.mkv');
+      expect(DownloadPathPolicy.sanitizeName('LPT9'), '_LPT9');
+      expect(DownloadPathPolicy.sanitizeName('cone.txt'), 'cone.txt');
+      expect(DownloadPathPolicy.sanitizeName('COM10.txt'), 'COM10.txt');
+    });
+
+    test('去掉结尾的点与空格', () {
+      expect(DownloadPathPolicy.sanitizeName('archive.'), 'archive');
+      expect(DownloadPathPolicy.sanitizeName('video.mp4  '), 'video.mp4');
+      expect(DownloadPathPolicy.sanitizeName('...'), '下载文件');
+    });
+
+    test('超长名截断后仍不以点结尾', () {
+      final name = DownloadPathPolicy.sanitizeName('${'a' * 119}.   ');
+      expect(name.length, lessThanOrEqualTo(DownloadPathPolicy.maxNameLength));
+      expect(RegExp(r'[ .]$').hasMatch(name), isFalse);
+    });
+
+    test('目录段同样清洗', () {
+      final path = DownloadPathPolicy.splitRelative('nul/子目录./a.mp4');
+      expect(path.directory, '_nul/子目录');
+      expect(path.fileName, 'a.mp4');
+    });
+  });
+
+  test('非 Windows 平台不改名字', () {
+    debugDefaultTargetPlatformOverride = TargetPlatform.android;
+    addTearDown(() => debugDefaultTargetPlatformOverride = null);
+    expect(DownloadPathPolicy.sanitizeName('CON.txt'), 'CON.txt');
+    expect(DownloadPathPolicy.sanitizeName('archive.'), 'archive.');
   });
 }
