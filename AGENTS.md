@@ -34,6 +34,17 @@ flutter build apk --release     # 未配置签名证书时产物未签名
 flutter build windows --release # Windows x64，产物在 build/windows/x64/runner/Release
 ```
 
+Windows 安装包（给最终用户的双击安装 setup.exe，Inno Setup 6）：
+
+```bash
+iscc /DAppVersion=1.0.0-beta /DVersionNumber=1.0.0.1 /DBuildNumber=1 installer/yunx.iss
+# 产物 installer/Output/yunx-setup-<版本>-x64.exe；也可双击 installer/build-setup.cmd
+```
+
+`.github/workflows/build.yml` 的 `windows` job 已经接好：构建完自动取简体中文语言文件、
+调 ISCC、把 `yunx-windows-x64-setup.exe` 与便携 zip 一起传 Release。改安装脚本时保持
+「最终用户不需要命令行」：不写 PATH、不注册命令行工具、不静默起服务。
+
 修改 Drift 表后重新生成（`lib/data/db/app_database.g.dart` 是生成文件，不要手改）：
 
 ```bash
@@ -63,7 +74,8 @@ dart run tool/gen_icons.dart
 | `lib/ui/` | 跨页面复用组件（文件列表、进度、转场、格式化等） |
 | `test/` | 与 `lib/` 对应的单元测试与 Widget 测试 |
 | `android/app/src/main/kotlin/com/yunx/flutter/` | Kotlin 原生桥、深链接/链接唤起、前台下载服务、崩溃页 |
-| `windows/runner/` | Windows 窗口、最小尺寸、Gopeed DLL 复制 |
+| `windows/runner/` | Windows 窗口、最小尺寸、单实例互斥、Gopeed DLL 复制 |
+| `installer/` | Windows setup.exe 安装脚本（`yunx.iss`）与一键构建（`build-setup.cmd/.ps1`） |
 | `tool/gen_icons.dart` | 应用图标生成脚本 |
 
 分层约定：
@@ -120,6 +132,12 @@ Gopeed 内核是 vendored 的 `android/app/libs/libgopeed.aar`（GPL-3.0），�
 - **Windows 保存逻辑在 Dart 侧**：`DownloadStorage(desktopOverride: true)` 会把文件复制到用户选择的目录，自动创建子目录并避开重名；UI 测试可用该参数覆盖平台，不需要真实 Windows 文件选择器。
 - **认证备份加密不能只改一端**：文件格式是 `Base64(magic + salt + iv + AES-GCM ciphertext/tag)`，PBKDF2-HMAC-SHA256 210000 次（V1 10000 次）。修改参数必须同时保留旧文件解密测试，否则 Android/Windows 互导会失败。
 - **Windows 登录页与视频隐藏 WebView 是两套能力**：`AppPlatform.supportsWebView` 控制网页登录；`videoWebViewAvailable` 仍只允许 Android，不要因为 Windows 登录可用就把抖音隐藏 WebView 打开。
+- **Windows 上不要再用 `Process.start` 拉命令行工具**：`explorer.exe`/`rundll32.exe` 可能被分到控制台（用户看到黑框），而且 Dart 会给含空格的参数整体加引号，`/select,` 退化成只打开目录。桌面端「打开 / 定位 / 打开链接」统一走 `data/system/windows_shell.dart` 的 `ShellExecuteW`，失败才回退 `Process.start`。
+- **文件名清洗要过 Windows 规则**：`DownloadPathPolicy` 只在 `AppPlatform.isWindows` 时去掉结尾的点与空格、给 `CON`/`PRN`/`COM1-9`/`LPT1-9`/`NUL` 之类保留名加下划线前缀；带盘符的 `C:/...` 一律当绝对路径处理。否则网盘上的 `CON.txt` 会让下载在 Windows 上直接失败。
+- **WebView2 数据目录不能留在 exe 旁边**：`main()` 在 Windows 上调 `WindowsShell.prepareWebViewDataFolder()`，把 `WEBVIEW2_USER_DATA_FOLDER` 指到 `%LOCALAPPDATA%\YunX\WebView2`；装到 Program Files 时默认位置写不进去，网页登录会静默失败。
+- **崩溃日志在 `%LOCALAPPDATA%\YunX\crash`**，与 Dart 侧 `logs/` 不是一个目录；`AppLog.readAll` 会把两个目录一起读出来（含 `.txt`），日志页才能看到原生崩溃。裁剪日志必须落到整行边界，否则半个 UTF-8 序列会让整页读不出内容。
+- **已安装副本单实例**（`windows/runner/main.cpp`）：从 `build\` 目录运行、带调试器、或命令行带 `--multiple` 时不拦，`flutter run` 不会被上一个实例挡住。
+- **Gopeed 内核按 exe 同目录的绝对路径加载**（`GopeedEngine.windowsLibraryPathFrom`）：裸文件名会被 PATH 上的旧 DLL 抢先命中；加载失败要给出「重新安装」这类可执行的提示，别把 `Failed to load dynamic library` 丢给用户。
 - **播放器请求头必须与下载一致**：`data/download/download_headers.dart` 的 `buildDownloadHeaders` 同时服务下载和预览；不要在新预览入口里只传 `Cookie`。带 `Referer` / `Cookie` / UA 的直链少一个头就是 403/黑屏。
 - **HLS 不一定带 `.m3u8` 后缀**：`MediaPlaybackSource.isHls` 为真时需要给 `NativePlayer` 设置 `demuxer-lavf-format=hls`；只靠 URL 后缀会漏掉 UC 等平台的转码流。
 - **播放器控制层不要 import `flutter/material.dart`**：应用主题由 `material_ui` 提供，media_kit 自带 Material 控件会拿不到主题。`features/player/player_chrome.dart` 使用 `material_ui`，并套透明 `Material` 以便全屏路由里的 Ink 正常工作。

@@ -23,7 +23,9 @@ import 'data/log/app_log.dart';
 import 'data/network/network_tls.dart';
 import 'data/network/pan123_device_id.dart';
 import 'data/system/deep_links.dart';
+import 'data/system/windows_shell.dart';
 import 'features/player/media_player_bootstrap.dart';
+import 'features/startup/startup_error_page.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -33,10 +35,27 @@ Future<void> main() async {
     unawaited(SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge));
     SystemChrome.setSystemUIOverlayStyle(systemBarStyleFor(Brightness.light));
   }
+  if (Platform.isWindows) {
+    // WebView2 默认把用户数据目录建在 exe 旁边；安装到 Program Files 时
+    // 普通用户写不进去，网页登录会直接失败。这里提前固定到当前用户目录。
+    WindowsShell.prepareWebViewDataFolder();
+  }
   installNetworkTlsOverrides();
   await AppLog.instance.init();
   MediaPlayerBootstrap.ensureInitialized();
   unawaited(DeepLinkService.instance.start());
+
+  var mounted = false;
+  var fatalShown = false;
+
+  // 启动阶段就失败时，桌面端原本只会留下一个永远不渲染的窗口：这里兜底
+  // 渲染一个可读的错误页，而不是让用户对着黑屏用任务管理器杀进程。
+  void handleFatal(Object error, StackTrace stack) {
+    AppLog.instance.error('未捕获异常', error: error, stack: stack);
+    if (mounted || fatalShown) return;
+    fatalShown = true;
+    runApp(StartupErrorApp(error: error, stack: stack));
+  }
 
   FlutterError.onError = (details) {
     AppLog.instance.error(
@@ -47,8 +66,9 @@ Future<void> main() async {
     FlutterError.presentError(details);
   };
   PlatformDispatcher.instance.onError = (error, stack) {
-    AppLog.instance.error('未捕获异常', error: error, stack: stack);
-    return false;
+    handleFatal(error, stack);
+    // 界面已经起来时保持原有行为，把异常交回默认处理逻辑。
+    return !(fatalShown && !mounted);
   };
 
   runZonedGuarded(
@@ -67,10 +87,9 @@ Future<void> main() async {
       );
 
       runApp(YunXApp(repository: repository));
+      mounted = true;
     },
-    (error, stack) {
-      AppLog.instance.error('Zone 未捕获异常', error: error, stack: stack);
-    },
+    handleFatal,
   );
 }
 
