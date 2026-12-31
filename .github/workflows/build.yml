@@ -304,6 +304,8 @@ jobs:
 
       - name: 生成 setup.exe
         shell: pwsh
+        env:
+          ISCC: ${{ steps.iscc.outputs.path }}
         run: |
           $pubspec = Get-Content pubspec.yaml -Raw
           $raw = [regex]::Match($pubspec, '(?m)^version:\s*(\S+)').Groups[1].Value
@@ -311,19 +313,56 @@ jobs:
           $parts = $raw -split '\+'
           $appVersion = $parts[0]
           $build = if ($parts.Count -gt 1) { $parts[1] } else { '1' }
-          # 文件属性里的版本必须是纯数字：预发布号会被 Inno 拒绝。
+          # 文件属性里的版本必须是纯数字：预发布号会被 Inno Setup 拒绝。
           $numeric = ($appVersion -split '-')[0]
           Write-Host "安装包版本: $appVersion (build $build) -> $numeric.$build"
-          & "${{ steps.iscc.outputs.path }}" `
-            "/DAppVersion=$appVersion" `
-            "/DVersionNumber=$numeric.$build" `
-            "/DBuildNumber=$build" `
-            "installer\yunx.iss"
+          $defines = @(
+            "/DAppVersion=$appVersion",
+            "/DVersionNumber=$numeric.$build",
+            "/DBuildNumber=$build"
+          )
+          $iss = "installer\yunx.iss"
+          & $env:ISCC @defines $iss
+          if ($LASTEXITCODE -ne 0) {
+            # 多半是语言文件版本与 runner 上的 Inno Setup 不匹配：退回内置英文向导再试一次。
+            Write-Warning '安装包编译失败，去掉简体中文语言文件后重试'
+            Remove-Item "installer\Languages\ChineseSimplified.isl" -ErrorAction SilentlyContinue
+            & $env:ISCC @defines $iss
+          }
           if ($LASTEXITCODE -ne 0) { throw "ISCC 编译失败（退出码 $LASTEXITCODE）" }
           $exe = Get-ChildItem "installer\Output\*.exe" | Select-Object -First 1
           if (-not $exe) { throw '未生成 setup.exe' }
           Rename-Item $exe.FullName "yunx-windows-x64-setup.exe"
           Get-Item "installer\Output\yunx-windows-x64-setup.exe" | Format-List Name, Length
+
+      # 配好 WIN_CERT_BASE64 / WIN_CERT_PASSWORD 就给 setup.exe 做代码签名；
+      # 没配则产物未签名，用户首次运行时 Windows 可能弹 SmartScreen 提示。
+      # 任何签名材料都不要打印、提交或写入日志。
+      - name: 签名安装包
+        shell: pwsh
+        env:
+          WIN_CERT_BASE64: ${{ secrets.WIN_CERT_BASE64 }}
+          WIN_CERT_PASSWORD: ${{ secrets.WIN_CERT_PASSWORD }}
+        run: |
+          $exe = "installer\Output\yunx-windows-x64-setup.exe"
+          if (-not $env:WIN_CERT_BASE64) {
+            Write-Host '未配置 WIN_CERT_BASE64，安装包保持未签名发布'
+            exit 0
+          }
+          $pfx = Join-Path $env:RUNNER_TEMP 'yunx-setup.pfx'
+          [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:WIN_CERT_BASE64))
+          $password = ConvertTo-SecureString $env:WIN_CERT_PASSWORD -AsPlainText -Force
+          $imported = Import-PfxCertificate -FilePath $pfx -CertStoreLocation Cert:\CurrentUser\My -Password $password
+          Remove-Item $pfx -Force
+          $thumb = $imported.Thumbprint
+          $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\signtool.exe" |
+            Select-Object -Last 1
+          if (-not $signtool) { throw '未找到 signtool.exe' }
+          & $signtool.FullName sign /fd SHA256 /sha1 $thumb /tr http://timestamp.digicert.com /td SHA256 $exe
+          if ($LASTEXITCODE -ne 0) { throw "signtool 签名失败（退出码 $LASTEXITCODE）" }
+          & $signtool.FullName verify /pa $exe
+          if ($LASTEXITCODE -ne 0) { throw '签名校验失败' }
+          Remove-Item "Cert:\CurrentUser\My\$thumb" -ErrorAction SilentlyContinue
 
       - name: 上传 Windows 包到 Release
         if: inputs.release

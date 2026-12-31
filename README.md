@@ -88,6 +88,11 @@ Windows 用户拿到的是**一个 `yunx-windows-x64-setup.exe`**：双击、点
    `installer/build-setup.cmd`。脚本会自动构建、编译安装包并打开产物目录
    （产物在 `installer/Output/`，两者都缺依赖时只会弹出下载页面，不会留在黑框里）。
 
+未做代码签名时，首次运行 `setup.exe` 可能看到「Windows 已保护你的电脑」：点「更多信息 →
+仍要运行」即可。仓库配置 `WIN_CERT_BASE64`、`WIN_CERT_PASSWORD` 两个 Secrets 后，CI 会用
+`signtool` 自动给安装包签名并校验；没有证书时照常发布未签名包（与 Android 的
+`KEYSTORE_*` 机制同构）。证书与口令只保存在 GitHub Secrets，不要入库、不要打进日志。
+
 ## 本地开发
 
 ```bash

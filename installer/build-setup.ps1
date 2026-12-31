@@ -97,7 +97,19 @@ try {
     $versionNumber = "$numeric.$build"
 
     Write-Host "[3/3] 编译安装包 $appVersion ($versionNumber)..." -ForegroundColor Cyan
-    & $iscc "/DAppVersion=$appVersion" "/DVersionNumber=$versionNumber" "/DBuildNumber=$build" (Join-Path $scriptDir 'yunx.iss')
+    $iss = Join-Path $scriptDir 'yunx.iss'
+    $defines = @(
+        "/DAppVersion=$appVersion",
+        "/DVersionNumber=$versionNumber",
+        "/DBuildNumber=$build"
+    )
+    & $iscc @defines $iss
+    if ($LASTEXITCODE -ne 0) {
+        # 多半是下载的简体中文语言文件与本机 Inno Setup 版本不匹配：退回内置英文向导重试。
+        Write-Warning '安装包编译失败，去掉下载的中文语言文件后重试'
+        Remove-Item $isl -ErrorAction SilentlyContinue
+        & $iscc @defines $iss
+    }
     if ($LASTEXITCODE -ne 0) { return Pause-Exit 1 "ISCC 编译失败（退出码 $LASTEXITCODE）" }
 
     $outputDir = Join-Path $scriptDir 'Output'
